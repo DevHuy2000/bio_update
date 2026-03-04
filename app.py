@@ -1,57 +1,77 @@
 import os
+import struct
 import requests
 from flask import Flask, request, jsonify, render_template_string
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
-from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 app = Flask(__name__)
+
+# ---------------------------------------------------------------------------
+# Protobuf manual encoder — không dùng thư viện protobuf, tránh lỗi Python 3.11+
+# ---------------------------------------------------------------------------
+def proto_varint(value):
+    """Encode một số nguyên dương thành varint bytes."""
+    buf = []
+    while True:
+        towrite = value & 0x7F
+        value >>= 7
+        if value:
+            buf.append(towrite | 0x80)
+        else:
+            buf.append(towrite)
+            break
+    return bytes(buf)
+
+def proto_field(field_number, wire_type, payload):
+    """Tạo một protobuf field: tag + payload."""
+    tag = (field_number << 3) | wire_type
+    return proto_varint(tag) + payload
+
+def proto_int32(field_number, value):
+    """Wire type 0 — varint."""
+    return proto_field(field_number, 0, proto_varint(value))
+
+def proto_string(field_number, text):
+    """Wire type 2 — length-delimited (string/bytes)."""
+    encoded = text.encode("utf-8")
+    return proto_field(field_number, 2, proto_varint(len(encoded)) + encoded)
+
+def proto_embedded(field_number, inner_bytes=b""):
+    """Wire type 2 — embedded message (hoặc EmptyMessage = b'')."""
+    return proto_field(field_number, 2, proto_varint(len(inner_bytes)) + inner_bytes)
+
+# ---------------------------------------------------------------------------
 
 class BioUpdater:
     def __init__(self):
         self.url = "https://clientbp.ggblueshark.com/UpdateSocialBasicInfo"
         self.key = bytes([89, 103, 38, 116, 99, 37, 68, 69, 117, 104, 54, 37, 90, 99, 94, 56])
-        self.iv = bytes([54, 111, 121, 90, 68, 114, 50, 50, 69, 51, 121, 99, 104, 106, 77, 37])
-        self.DataMsg, self.EmptyMsg = self._setup_proto()
-
-    def _setup_proto(self):
-        f = descriptor_pb2.FileDescriptorProto()
-        f.name = "data.proto"; f.syntax = "proto3"
-        msg = f.message_type.add(); msg.name = "Data"
-        emp = f.message_type.add(); emp.name = "EmptyMessage"
-
-        def add_field(name, number, _type, type_name=None):
-            fd = msg.field.add()
-            fd.name, fd.number, fd.label, fd.type = name, number, 1, _type
-            if type_name: fd.type_name = type_name
-
-        add_field("field_2", 2, 5)
-        add_field("field_5", 5, 11, "EmptyMessage")
-        add_field("field_6", 6, 11, "EmptyMessage")
-        add_field("field_8", 8, 9)
-        add_field("field_9", 9, 5)
-        add_field("field_11", 11, 11, "EmptyMessage")
-        add_field("field_12", 12, 11, "EmptyMessage")
-
-        pool = descriptor_pool.Default()
-        pool.Add(f)
-        return (
-            message_factory.GetMessageClass(pool.FindMessageTypeByName("Data")),
-            message_factory.GetMessageClass(pool.FindMessageTypeByName("EmptyMessage"))
-        )
+        self.iv  = bytes([54, 111, 121, 90, 68, 114, 50, 50, 69, 51, 121, 99, 104, 106, 77, 37])
 
     def encrypt_data(self, data):
         cipher = AES.new(self.key, AES.MODE_CBC, self.iv)
         return cipher.encrypt(pad(data, AES.block_size))
 
     def build_payload(self, bio):
-        p = self.DataMsg()
-        p.field_2 = 17
-        p.field_8 = bio
-        p.field_9 = 1
-        for f in [p.field_5, p.field_6, p.field_11, p.field_12]:
-            f.CopyFrom(self.EmptyMsg())
-        return p.SerializeToString()
+        """
+        Tái tạo thủ công message Data:
+          field_2  = 17          (int32,  field 2)
+          field_5  = EmptyMsg()  (embedded, field 5)
+          field_6  = EmptyMsg()  (embedded, field 6)
+          field_8  = bio         (string,  field 8)
+          field_9  = 1           (int32,  field 9)
+          field_11 = EmptyMsg()  (embedded, field 11)
+          field_12 = EmptyMsg()  (embedded, field 12)
+        """
+        payload  = proto_int32(2, 17)
+        payload += proto_embedded(5)
+        payload += proto_embedded(6)
+        payload += proto_string(8, bio)
+        payload += proto_int32(9, 1)
+        payload += proto_embedded(11)
+        payload += proto_embedded(12)
+        return payload
 
     def update_bio(self, bio, token):
         headers = {
@@ -377,8 +397,8 @@ HTML_PAGE = '''<!DOCTYPE html>
 
     <div class="field-group">
       <label>Token</label>
-      <input type="password" id="token" placeholder="Nhập JWT Token" autocomplete="off">
-      <p class="token-hint">⟡ Chỉ Hoạt động Cho JWT Token.!</p>
+      <input type="password" id="token" placeholder="Access Token hoặc JWT..." autocomplete="off">
+      <p class="token-hint">⟡ Hỗ trợ Access Token (64 ký tự) & JWT</p>
     </div>
 
     <div class="divider"></div>
